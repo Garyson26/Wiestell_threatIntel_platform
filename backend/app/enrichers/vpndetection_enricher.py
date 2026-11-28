@@ -4,7 +4,7 @@ Says whether an IP IOC is a commercial VPN's exit, a Tor node or a privacy relay
 (iCloud Private Relay, an enterprise web gateway), and on a paid key names the VPN
 provider and adds the proxy and hosting flags. Registered only when
 ``VPNDETECTION_API_KEY`` is set, so no indicator is sent anywhere until the operator
-opts in. A free key answers the VPN, Tor and relay flags with no daily or monthly cap.
+opts in. A free key answers the VPN, Tor and relay flags.
 
 It produces no risk signal: a VPN exit or a Tor node says how an attacker connects,
 not that the indicator is malicious, so it is context for the analyst and leaves the
