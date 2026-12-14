@@ -7,10 +7,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
 from app.api.deps import get_current_user, require_admin, require_admin_or_cron
 from app.database import get_db
+from app.models.enrichment import Enrichment
 from app.models.feed import FeedSource
+from app.models.ioc import IOC
 from app.schemas.feed import FeedCreate, FeedUpdate, FeedResponse
+from app.services.enrichment_engine import enrich_ioc
 from app.services.feed_scheduler import FEED_CONNECTORS, _effective_interval, run_feed_sync
 from app.utils import to_ist_str
+from app.utils.sanitize import redact_secrets
 
 logger = structlog.get_logger()
 
@@ -145,14 +149,7 @@ async def _run_sync_all_background(
     it was asked for is already happening.
     """
     global _sweep_running
-    from datetime import datetime
-    from sqlalchemy import select
-    from sqlalchemy.orm import selectinload
-    from app.models.enrichment import Enrichment
-    from app.models.ioc import IOC
-    from app.services.enrichment_engine import enrich_ioc
-    from app.database import AsyncSessionLocal
-    
+
     if _sweep_running:
         logger.warning(
             "background_cron_already_running",
@@ -178,167 +175,188 @@ async def _sync_all_sweep(
     enrich: bool,
     enrich_limit: int
 ):
-    """The sweep itself. Split out so the single-flight guard wraps it in one place."""
+    """The sweep itself. Split out so the single-flight guard wraps it in one place.
+
+    NO SESSION SPANS THE FEED SYNC, and each enriched IOC commits in its own session
+    (#103). Until then one session ran from the step-1 feed SELECT to the end of step 2
+    and was never committed, which broke enrichment three separate ways:
+
+    * closing it rolled back every enrichment row and rescore -- the step has never
+      persisted anything since it was added (3578014, 2026-04-11);
+    * its REPEATABLE READ snapshot was fixed by the step-1 SELECT, so step 2 could not
+      see IOCs that this run's feed sync had just committed;
+    * it sat idle through the whole feed sync, so a sync longer than `wait_timeout`
+      (300 s per connection, `database._set_mysql_session_timeouts`) got it dropped,
+      and step 2's first query failed with 2013.
+
+    All three were observed on MariaDB 11.8 -- see tests/test_sync_all_sweep_mysql.py.
+    """
     from datetime import datetime
 
     from app.database import AsyncSessionLocal
 
+    start_time = datetime.utcnow()
+
+    # ═══════════════════════════════════════════════════════════════════════
+    # STEP 1: FEED SYNCHRONIZATION
+    # ═══════════════════════════════════════════════════════════════════════
+    logger.info("background_cron_started", step="feed_sync", force=force, feed_slug=feed_slug)
+
+    # Build query - filter by slug if specified
+    query = select(FeedSource).where(FeedSource.is_enabled == True)  # noqa: E712
+    if feed_slug:
+        query = query.where(FeedSource.slug == feed_slug)
+
+    # Read and release. run_feed_sync opens its own sessions, and the attributes read
+    # below are loaded here -- nothing is committed, so nothing expires.
     async with AsyncSessionLocal() as db:
-        start_time = datetime.utcnow()
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # STEP 1: FEED SYNCHRONIZATION
-        # ═══════════════════════════════════════════════════════════════════════
-        logger.info("background_cron_started", step="feed_sync", force=force, feed_slug=feed_slug)
-        
-        # Build query - filter by slug if specified
-        query = select(FeedSource).where(FeedSource.is_enabled == True)  # noqa: E712
-        if feed_slug:
-            query = query.where(FeedSource.slug == feed_slug)
-        
         result = await db.execute(query)
         feeds = result.scalars().all()
-        
-        if feed_slug and not feeds:
-            logger.error("background_cron_feed_not_found", slug=feed_slug)
-            return
-        
-        now = datetime.utcnow()
-        synced_results = []
-        skipped_count = 0
-        
-        for feed in feeds:
 
-            # Check if feed should be synced
-            if not force:
-                # SMART MODE, and this is THE LIVE PATH -- the asyncio scheduler in
-                # feed_scheduler.py is never started (see CLAUDE.md), so this endpoint
-                # is what the deploy cron drives. The cadence fix and back-off therefore
-                # have to be applied HERE, not only in `_tick`.
-                #
-                # Found by the 2026-08-17 deploy rehearsal: Section A moved the
-                # scheduling input to `last_attempt_at` and stopped stamping
-                # `last_sync_at` on failure, but this check still read `last_sync_at`.
-                # The combination was a REGRESSION on the live path, not merely a missed
-                # improvement: a failing feed's `last_sync_at` is now frozen at its last
-                # SUCCESS, so `overdue` was permanently true and the feed would be
-                # retried on every single cron run forever -- exactly the behaviour
-                # back-off exists to prevent, made worse by the very change that
-                # introduced back-off.
-                freq = feed.sync_frequency or 3600  # default 1 hour
-                last = feed.last_attempt_at
-                interval = _effective_interval(freq, feed.consecutive_failures or 0)
-                overdue = last is None or (now - last).total_seconds() >= interval
+    if feed_slug and not feeds:
+        logger.error("background_cron_feed_not_found", slug=feed_slug)
+        return
 
-                if not overdue:
-                    skipped_count += 1
-                    continue
-            # If force=True, skip the overdue check and sync all feeds
-                
-            connector_path = FEED_CONNECTORS.get(feed.slug)
-            if not connector_path:
-                logger.warning("background_sync_no_connector", slug=feed.slug)
-                synced_results.append({
-                    "feed_id": str(feed.id),
-                    "name": feed.name,
-                    "slug": feed.slug,
-                    "status": "error",
-                    "message": "No connector registered"
-                })
+    now = datetime.utcnow()
+    synced_results = []
+    skipped_count = 0
+
+    for feed in feeds:
+
+        # Check if feed should be synced
+        if not force:
+            # SMART MODE, and this is THE LIVE PATH -- the asyncio scheduler in
+            # feed_scheduler.py is never started (see CLAUDE.md), so this endpoint
+            # is what the deploy cron drives. The cadence fix and back-off therefore
+            # have to be applied HERE, not only in `_tick`.
+            #
+            # Found by the 2026-08-17 deploy rehearsal: Section A moved the
+            # scheduling input to `last_attempt_at` and stopped stamping
+            # `last_sync_at` on failure, but this check still read `last_sync_at`.
+            # The combination was a REGRESSION on the live path, not merely a missed
+            # improvement: a failing feed's `last_sync_at` is now frozen at its last
+            # SUCCESS, so `overdue` was permanently true and the feed would be
+            # retried on every single cron run forever -- exactly the behaviour
+            # back-off exists to prevent, made worse by the very change that
+            # introduced back-off.
+            freq = feed.sync_frequency or 3600  # default 1 hour
+            last = feed.last_attempt_at
+            interval = _effective_interval(freq, feed.consecutive_failures or 0)
+            overdue = last is None or (now - last).total_seconds() >= interval
+
+            if not overdue:
+                skipped_count += 1
                 continue
-            
-            # Sync synchronously (blocking)
-            try:
-                await run_feed_sync(
-                    feed_id=str(feed.id),
-                    feed_slug=feed.slug,
-                    connector_path=connector_path
-                )
-                
-                synced_results.append({
-                    "feed_id": str(feed.id),
-                    "name": feed.name,
-                    "slug": feed.slug,
-                    "status": "success",
-                    "last_sync": to_ist_str(feed.last_sync_at) if feed.last_sync_at else "never",
-                })
-                
-                logger.info("background_sync_success", feed=feed.slug, forced=force)
-                
-            except Exception as e:
-                logger.error("background_sync_failed", feed=feed.slug, error=str(e))
-                synced_results.append({
-                    "feed_id": str(feed.id),
-                    "name": feed.name,
-                    "slug": feed.slug,
-                    "status": "failed",
-                    "error": str(e)
-                })
-        
-        synced_count = len([r for r in synced_results if r.get("status") == "success"])
-        failed_count = len([r for r in synced_results if r.get("status") == "failed"])
-        
-        feed_sync_duration = (datetime.utcnow() - start_time).total_seconds()
-        logger.info("background_feed_sync_completed", 
-                    synced=synced_count, 
-                    failed=failed_count,
-                    skipped=skipped_count,
-                    duration_sec=feed_sync_duration)
-        
-        # ═══════════════════════════════════════════════════════════════════════
-        # STEP 2: ENRICHMENT
-        # ═══════════════════════════════════════════════════════════════════════
-        if enrich:
-            enrich_start = datetime.utcnow()
-            logger.info("background_enrichment_started", limit=enrich_limit)
-            
-            # Find IOCs without enrichment (up to limit)
-            no_enrichment_query = (
-                select(IOC)
-                .options(selectinload(IOC.enrichments))
-                .outerjoin(Enrichment, IOC.id == Enrichment.ioc_id)
-                .where(Enrichment.id.is_(None))
-                .limit(enrich_limit)
+        # If force=True, skip the overdue check and sync all feeds
+
+        connector_path = FEED_CONNECTORS.get(feed.slug)
+        if not connector_path:
+            logger.warning("background_sync_no_connector", slug=feed.slug)
+            synced_results.append({
+                "feed_id": str(feed.id),
+                "name": feed.name,
+                "slug": feed.slug,
+                "status": "error",
+                "message": "No connector registered"
+            })
+            continue
+
+        # Sync synchronously (blocking)
+        try:
+            await run_feed_sync(
+                feed_id=str(feed.id),
+                feed_slug=feed.slug,
+                connector_path=connector_path
             )
-            result = await db.execute(no_enrichment_query)
-            iocs_to_enrich = result.scalars().all()
-            
-            logger.info("found_unenriched_iocs", count=len(iocs_to_enrich))
-            
-            # Enrich each IOC synchronously
-            enriched = 0
-            failed = 0
-            
-            for ioc in iocs_to_enrich:
-                try:
+
+            synced_results.append({
+                "feed_id": str(feed.id),
+                "name": feed.name,
+                "slug": feed.slug,
+                "status": "success",
+                "last_sync": to_ist_str(feed.last_sync_at) if feed.last_sync_at else "never",
+            })
+
+            logger.info("background_sync_success", feed=feed.slug, forced=force)
+
+        except Exception as e:
+            logger.error("background_sync_failed", feed=feed.slug, error=str(e))
+            synced_results.append({
+                "feed_id": str(feed.id),
+                "name": feed.name,
+                "slug": feed.slug,
+                "status": "failed",
+                "error": str(e)
+            })
+
+    synced_count = len([r for r in synced_results if r.get("status") == "success"])
+    failed_count = len([r for r in synced_results if r.get("status") == "failed"])
+
+    feed_sync_duration = (datetime.utcnow() - start_time).total_seconds()
+    logger.info("background_feed_sync_completed",
+                synced=synced_count,
+                failed=failed_count,
+                skipped=skipped_count,
+                duration_sec=feed_sync_duration)
+
+    # ═══════════════════════════════════════════════════════════════════════
+    # STEP 2: ENRICHMENT
+    # ═══════════════════════════════════════════════════════════════════════
+    enriched = 0
+    if enrich:
+        enrich_start = datetime.utcnow()
+        logger.info("background_enrichment_started", limit=enrich_limit)
+
+        # Never-enriched IOCs only (up to the limit).
+        due_query = (
+            select(IOC.id)
+            .outerjoin(Enrichment, IOC.id == Enrichment.ioc_id)
+            .where(Enrichment.id.is_(None))
+            .limit(enrich_limit)
+        )
+        # A fresh session, opened after the feed sync, so this run's IOCs are visible.
+        async with AsyncSessionLocal() as db:
+            ioc_ids = (await db.execute(due_query)).scalars().all()
+
+        logger.info("found_unenriched_iocs", count=len(ioc_ids))
+
+        failed = 0
+
+        for ioc_id in ioc_ids:
+            try:
+                # One session and one commit per IOC, as `_run_backfill` does: a
+                # failure loses that IOC only, and no row lock outlives its IOC.
+                async with AsyncSessionLocal() as db:
+                    ioc = await db.get(IOC, ioc_id)
+                    if ioc is None:  # deleted since the selection
+                        continue
                     await enrich_ioc(db, ioc)
-                    await db.flush()
-                    enriched += 1
-                    
-                    if enriched % 10 == 0:
-                        logger.info("background_enrichment_progress", 
-                                   enriched=enriched, 
-                                   total=len(iocs_to_enrich))
-                                   
-                except Exception as e:
-                    failed += 1
-                    logger.warning("background_enrichment_failed", 
-                                  ioc_id=str(ioc.id), 
-                                  ioc_value=ioc.value,
-                                  error=str(e))
-            
-            enrichment_duration = (datetime.utcnow() - enrich_start).total_seconds()
-            
-            logger.info("background_enrichment_completed", 
-                       enriched=enriched, 
-                       failed=failed,
-                       duration_sec=enrichment_duration)
-        
-        total_duration = (datetime.utcnow() - start_time).total_seconds()
-        logger.info("background_cron_completed",
-                   total_duration_sec=round(total_duration, 2),
-                   synced_feeds=synced_count,
-                   enriched_iocs=enriched if enrich else 0)
+                    await db.commit()
+                enriched += 1
+
+                if enriched % 10 == 0:
+                    logger.info("background_enrichment_progress",
+                               enriched=enriched,
+                               total=len(ioc_ids))
+
+            except Exception as e:
+                failed += 1
+                logger.warning("background_enrichment_failed",
+                              ioc_id=str(ioc_id),
+                              error=redact_secrets(str(e)))
+
+        enrichment_duration = (datetime.utcnow() - enrich_start).total_seconds()
+
+        logger.info("background_enrichment_completed",
+                   enriched=enriched,
+                   failed=failed,
+                   duration_sec=enrichment_duration)
+
+    total_duration = (datetime.utcnow() - start_time).total_seconds()
+    logger.info("background_cron_completed",
+               total_duration_sec=round(total_duration, 2),
+               synced_feeds=synced_count,
+               enriched_iocs=enriched)
 
 
 @router.post("/sync-all", status_code=202, dependencies=[Depends(require_admin_or_cron)])
