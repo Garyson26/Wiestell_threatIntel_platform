@@ -193,7 +193,17 @@ NEUTRAL_REPUTATION = 30.0
 #      and the default profile (recency 15%) are the affected terms. Direction is
 #      downward for anything genuinely old, which is a correction, not a regression —
 #      but a tester who has seen the old dashboard will read it as one.
-SCORING_MODEL_VERSION = 10
+#   11  2026-12-14  #105: the version-3 re-read gate never worked for first-seen-only
+#      sources. `_make_ioc` defaulted `last_seen` to now(), so the gate compared ingest
+#      time with the stored value and every re-read counted as a sighting: +1 and
+#      last_seen = now on every sync, and the insert stored ingest time too. Affects
+#      ThreatFox, OTX, MalwareBazaar's API paths, URLhaus rows with a blank
+#      `last_online`, and netapi rows with a blank `last_seen`; Feodo Tracker now passes
+#      its `last_online`. Again inputs only: FREQUENCY falls back toward 1 sighting and
+#      RECENCY decays from the source's date instead of reading 100 at every write.
+#      Direction is downward. Existing rows need scripts/repair_first_seen_sightings.py
+#      before any rescore, because every rescore path reads the stored count.
+SCORING_MODEL_VERSION = 11
 
 # SHA-256 over the score-determining code, docstrings and formatting excluded. Moves
 # together with SCORING_MODEL_VERSION in review; see

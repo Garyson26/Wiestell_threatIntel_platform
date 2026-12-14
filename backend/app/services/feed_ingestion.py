@@ -441,9 +441,16 @@ def _next_sighting_and_last_seen(
 def _source_observed_at(raw: Dict[str, Any]) -> Optional[datetime]:
     """The source's own observation time for this IOC, naive UTC, or None.
 
-    Prefers ``last_seen`` (URLhaus's ``last_online``, which genuinely advances when
-    a URL is re-confirmed) and falls back to ``first_seen`` (``dateadded``,
-    ``first_seen_utc`` — which never advance, so those feeds settle at one sighting).
+    Prefers ``last_seen`` (URLhaus's and Feodo's ``last_online``, which genuinely
+    advance when an indicator is re-confirmed) and falls back to ``first_seen``
+    (``dateadded``, ``first_seen_utc`` — which never advance, so those feeds settle
+    at one sighting).
+
+    For anything built by ``BaseFeed._make_ioc`` the fallback is now taken there:
+    a first-seen-only record carries ``last_seen = first_seen``. Until #105 that
+    function defaulted ``last_seen`` to ``now()``, so this fallback was unreachable
+    and the "source time" was always ingest time. It stays for raw dicts built
+    elsewhere.
 
     Whole-second, via :func:`_strip_tz` — which is also what the write path uses, so
     the compared and stored values are normalised identically. See :func:`_now` for
