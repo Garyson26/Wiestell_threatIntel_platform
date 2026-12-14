@@ -1,13 +1,13 @@
 # FastAPI & ASGI
-fastapi==0.165.1          # >=0.115.3 fixes starlette multipart DoS (CVE-2024-47874)
-uvicorn[standard]==0.55.0
+fastapi==0.167.0          # >=0.115.3 fixes starlette multipart DoS (CVE-2024-47874)
+uvicorn[standard]==0.56.0
 python-multipart==0.0.34  # form parser. NOTE: no endpoint accepts multipart/form-data
                           # or file uploads (verified 2026-08-03), so its advisories
                           # -- arbitrary file write, unbounded-header DoS, quadratic
                           # querystring -- are unreachable in this application.
 
 # Database
-sqlalchemy[asyncio]==2.1.9  # the extra installs greenlet, which the async engine needs;
+sqlalchemy[asyncio]==2.1.10  # the extra installs greenlet, which the async engine needs;
                             # SQLAlchemy 2.1 stopped installing it by default (#136)
 aiomysql==0.3.2           # 0.2.0 allowed arbitrary client file read via a malicious
                           # MySQL server (LOAD DATA LOCAL INFILE class). Low probability
