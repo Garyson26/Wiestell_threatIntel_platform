@@ -265,12 +265,12 @@ class TestAFreshSeedEnablesEveryFeed:
             "with the reason — silence reads as an oversight, which is what it was."
         )
 
-    def test_a_fresh_seed_would_produce_eleven_enabled_feeds(self):
-        """The rehearsal's assertion, pinned: 11/11, not 9/11."""
+    def test_a_fresh_seed_would_produce_twelve_enabled_feeds(self):
+        """The rehearsal's assertion, pinned: 11/11, not 9/11 -- 12/12 since the NetAPI feed."""
         mod = _seeder_module()
         enabled = [f for f in mod.FEEDS if f.get("is_enabled") is True]
-        assert len(enabled) == 11, (
-            f"a fresh seed produces {len(enabled)} enabled feeds, expected 11"
+        assert len(enabled) == 12, (
+            f"a fresh seed produces {len(enabled)} enabled feeds, expected 12"
         )
 
     @pytest.mark.parametrize("slug", ["cisa-kev", "ecrimelabs-metasploit", "misp-cert-fr"])

@@ -45,6 +45,7 @@ FEED_CONNECTORS: dict[str, str] = {
     "feodo-tracker-feed": "app.feeds.feodo_tracker.FeodoTrackerFeed",
     "otx-alienvault": "app.feeds.otx_alienvault.OTXAlienVaultFeed",
     "abuseipdb": "app.feeds.abuseipdb.AbuseIPDBFeed",
+    "netapi-attackers": "app.feeds.netapi.NetAPIAttackersFeed",
     # NOTE: "phishtank" and "virustotal" were removed on 2026-07-29 along with
     # their connector modules. Their `feed_sources` rows are *not* deleted — they
     # are soft-disabled via `is_enabled` (revision e5f6a7b80002), because

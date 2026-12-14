@@ -9,11 +9,12 @@ from app.feeds.base import SHAPE_SLIDING_WINDOW
 from app.feeds.cisa_kev import CISAKEVFeed
 from app.feeds.ecrimelabs import ECrimeLabsCVEFeed
 from app.feeds.misp_cert_fr import MISPCertFRFeed
+from app.feeds.netapi import NetAPIAttackersFeed
 from app.schemas.feed import FeedCreate, FeedUpdate
 from app.services.feed_ingestion import _normalize_batch
 from app.services.feed_scheduler import FEED_CONNECTORS
 
-NEW_CONNECTORS = [CISAKEVFeed, ECrimeLabsCVEFeed, MISPCertFRFeed]
+NEW_CONNECTORS = [CISAKEVFeed, ECrimeLabsCVEFeed, MISPCertFRFeed, NetAPIAttackersFeed]
 
 
 class TestRegistry:
@@ -81,6 +82,40 @@ class TestCISAKEV:
 
     async def test_empty_catalogue_is_not_an_error(self):
         assert await CISAKEVFeed(api_key=None).parse({}) == []
+
+
+
+class TestNetAPIAttackers:
+    RAW = (
+        "ip,first_seen,last_seen,category,top_threat,threats,country,asn,as_name,sensors\n"
+        '113.181.9.104,2026-12-09T03:12:40Z,2026-12-10T16:04:24Z,C,ms17-010-exploit,'
+        'ms17-010-exploit|smb-probe,VN,45899,"VNPT Corp",4\n'
+        "198.51.100.7,2026-12-10T08:00:00Z,2026-12-10T09:00:00Z,B,ssh-bruteforce,ssh-bruteforce,,,,1\n"
+        ",2026-12-10T08:00:00Z,2026-12-10T09:00:00Z,A,,,,,,1\n"     # no address
+    )
+
+    async def test_parses_times_category_and_threats(self):
+        iocs = await NetAPIAttackersFeed(api_key=None).parse(self.RAW)
+        assert [i["value"] for i in iocs] == ["113.181.9.104", "198.51.100.7"]
+        ioc = iocs[0]
+        assert ioc["type"] == "ip"
+        assert {"netapi", "honeypot", "exploit", "ms17-010-exploit"} <= set(ioc["tags"])
+        assert ioc["threat_score"] == 75
+        assert ioc["mitre_techniques"] == ["T1190"]
+        assert ioc["metadata"]["threats"] == ["ms17-010-exploit", "smb-probe"]
+        assert ioc["metadata"]["as_name"] == "VNPT Corp"
+        assert ioc["first_seen"].isoformat() == "2026-12-09T03:12:40+00:00"
+        assert ioc["last_seen"].isoformat() == "2026-12-10T16:04:24+00:00"
+        assert ioc["_source_timestamped"] is True
+        assert iocs[1]["threat_score"] == 65
+        assert iocs[1]["mitre_techniques"] == ["T1110"]
+
+    async def test_returns_plain_dicts(self):
+        iocs = await NetAPIAttackersFeed(api_key=None).parse(self.RAW)
+        assert all(isinstance(i, dict) for i in iocs)
+
+    async def test_header_only_is_not_an_error(self):
+        assert await NetAPIAttackersFeed(api_key=None).parse(self.RAW.split("\n")[0] + "\n") == []
 
 
 class TestECrimeLabs:
@@ -722,9 +757,10 @@ class TestRollingWindowCoverage:
         from app.feeds.ecrimelabs import ECrimeLabsCVEFeed
         from app.feeds.emergingthreats import EmergingThreatsFeed
         from app.feeds.misp_cert_fr import MISPCertFRFeed
+        from app.feeds.netapi import NetAPIAttackersFeed
 
         for connector in (CISAKEVFeed, ECrimeLabsCVEFeed, MISPCertFRFeed,
-                          BlocklistDeFeed, EmergingThreatsFeed):
+                          BlocklistDeFeed, EmergingThreatsFeed, NetAPIAttackersFeed):
             assert connector.source_shape != SHAPE_SLIDING_WINDOW, connector.__name__
 
     def test_measured_windows_leave_room_for_the_governing_interval(self):
@@ -971,6 +1007,7 @@ class TestDeclarationTaxonomy:
             "EmergingThreatsFeed": SHAPE_CURRENT_STATE_LIST,
             "AbuseIPDBFeed": SHAPE_CURRENT_STATE_LIST,
             "FeodoTrackerFeed": SHAPE_CURRENT_STATE_LIST,
+            "NetAPIAttackersFeed": SHAPE_CURRENT_STATE_LIST,
             "CISAKEVFeed": SHAPE_CUMULATIVE_CATALOGUE,
             "ECrimeLabsCVEFeed": SHAPE_CUMULATIVE_CATALOGUE,
             "MISPCertFRFeed": SHAPE_CUMULATIVE_CATALOGUE,

@@ -15,7 +15,7 @@
 
 ## Features
 
-- **Feed ingestion.** 11 open-source threat feeds, 6 of which need no API key.
+- **Feed ingestion.** 12 open-source threat feeds, 7 of which need no API key.
 - **Enrichment.** WHOIS, DNS, GeoIP, reputation (AbuseIPDB / OTX), VPN and Tor flags (VPNDetection), MalwareBazaar, YARAify, NVD and more.
 - **Threat scoring.** A weighted 0–100 score per IOC, bucketed into Critical, High, Medium and Low.
 - **MITRE ATT&CK.** Technique mapping with a matrix and heatmap view.

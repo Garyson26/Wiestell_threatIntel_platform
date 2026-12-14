@@ -276,9 +276,18 @@ FEEDS = [
         "is_enabled": True,
         "sync_frequency": 18000,
     },
+    {
+        "name": "NetAPI Honeypot Attackers",
+        "slug": "netapi-attackers",
+        "description": "IPs that attacked NetAPI's honeypot sensors in the last 48 hours",
+        "feed_type": "csv",
+        "url": "https://netapi.com/api2/?method=compromised&dataset_type=ip&format=csv",
+        "is_enabled": True,
+        "sync_frequency": 18000,
+    },
     # NOTE: PhishTank and VirusTotal were removed on 2026-07-29 along with their
-    # connector modules, leaving 11 feeds. Any existing `feed_sources` rows for
-    # them are soft-disabled by revision e5f6a7b80002 rather than deleted —
+    # connector modules, leaving 11 feeds (12 since the NetAPI feed). Any existing
+    # `feed_sources` rows for them are soft-disabled by revision e5f6a7b80002 rather than deleted —
     # `ioc_sources` still links them to indicators they contributed, and deleting
     # the rows would lower `source_count` for each of those.
 ]
