@@ -179,6 +179,30 @@ class TestEnrichmentIsCommitted:
         assert not [e for e in world.log if e[0] in ("enrich", "commit")]
 
 
+class TestTheSelection:
+    async def test_it_refreshes_expired_rows_and_returns_each_ioc_once(self, sweep):
+        """Section E's predicate, and DISTINCT so expired rows do not eat the limit.
+
+        The predicate outer-joins one row per enrichment, so an IOC with several
+        expired sources comes back several times. Measured on MariaDB at the cron's
+        6-hour interval, a LIMIT of 100 reached 50 distinct IOCs (34 at 24 hours).
+        """
+        from sqlalchemy.dialects import mysql
+
+        world = await sweep(_World(ioc_ids=["a"]), enrich_limit=7)
+        selects = [
+            str(s.compile(dialect=mysql.dialect()))
+            for s in world.statements
+            if "enrichments" in str(s)
+        ]
+        assert len(selects) == 1, selects
+        sql = selects[0]
+        assert "DISTINCT" in sql, sql
+        assert "expires_at" in sql, f"expired rows are never refreshed: {sql}"
+        assert "json_extract" in sql.lower(), f"failed rows are not excluded: {sql}"
+        assert "LIMIT" in sql, sql
+
+
 class TestNoSessionSpansTheFeedSync:
     async def test_no_session_is_open_while_feeds_sync(self, sweep):
         """A session held across step 1 breaks step 2 twice over, both seen on MariaDB.

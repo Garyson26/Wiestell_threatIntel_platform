@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import structlog
 from app.api.deps import get_current_user, require_admin, require_admin_or_cron
+from app.api.enrichment import _needs_enrichment
 from app.database import get_db
 from app.models.enrichment import Enrichment
 from app.models.feed import FeedSource
@@ -307,11 +308,16 @@ async def _sync_all_sweep(
         enrich_start = datetime.utcnow()
         logger.info("background_enrichment_started", limit=enrich_limit)
 
-        # Never-enriched IOCs only (up to the limit).
+        # Section E's selection, shared with the backfill: never enriched, or expired
+        # and not a recorded failure. DISTINCT because the predicate is over an outer
+        # join with one row per enrichment source: without it an IOC with several
+        # expired sources takes several slots of `enrich_limit`. Measured on MariaDB at
+        # the cron's 6-hour interval, LIMIT 100 reached 50 distinct IOCs (34 at 24 h).
         due_query = (
             select(IOC.id)
             .outerjoin(Enrichment, IOC.id == Enrichment.ioc_id)
-            .where(Enrichment.id.is_(None))
+            .where(_needs_enrichment())
+            .distinct()
             .limit(enrich_limit)
         )
         # A fresh session, opened after the feed sync, so this run's IOCs are visible.
