@@ -16,9 +16,9 @@ class FeodoTrackerFeed(BaseFeed):
     slug = "feodo-tracker"
 
     # The recommended blocklist holds currently-active C2s; entries are removed when a
-    # botnet is taken down. Presence re-asserts liveness, so `last_seen` advances and the
-    # counter stays put. Timestamped, like AbuseIPDB -- see the note there for why this
-    # could not be declared before.
+    # botnet is taken down. Timestamped, like AbuseIPDB -- see the note there for why
+    # this could not be declared before -- so it takes the timestamped re-read gate:
+    # `last_seen` and the counter advance only when `last_online` does (#105).
     source_shape = SHAPE_CURRENT_STATE_LIST
     feed_type = "csv"
     url = _CSV_URL
@@ -67,6 +67,21 @@ class FeodoTrackerFeed(BaseFeed):
                 except ValueError:
                     pass
 
+                # `last_online` is abuse.ch's re-confirmation date (date only, e.g.
+                # "2026-03-12"). It is the real last observation, so it becomes
+                # `last_seen`: it advances only when the C2 is re-confirmed, which is
+                # what the re-read gate should count. Until #105 it went only into
+                # metadata, and `last_seen` was ingest time on every sync. Clamped to
+                # first_seen, because a date-only value reads as midnight and can fall
+                # before a same-day first_seen.
+                last_seen: Optional[datetime] = None
+                try:
+                    last_seen = datetime.strptime(last_online, "%Y-%m-%d")
+                except ValueError:
+                    pass
+                if last_seen and first_seen and last_seen < first_seen:
+                    last_seen = first_seen
+
                 iocs.append(self._make_ioc(
                     ioc_type="ip",
                     value=dst_ip,
@@ -74,6 +89,7 @@ class FeodoTrackerFeed(BaseFeed):
                     threat_score=threat_score,
                     confidence=90,
                     first_seen=first_seen,
+                    last_seen=last_seen,
                     metadata={
                         "source": "feodo-tracker",
                         "threat_type": "botnet_c2",

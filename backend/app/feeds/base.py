@@ -488,7 +488,12 @@ class BaseFeed(abc.ABC):
             "metadata": metadata or {},
             "mitre_techniques": mitre_techniques or [],
             "first_seen": first_seen or datetime.now(timezone.utc),
-            "last_seen": last_seen or datetime.now(timezone.utc),
+            # A source that reports only `first_seen` has told us when it LAST saw the
+            # indicator too: then. Defaulting to now() here (#105) made the re-read gate
+            # compare ingest time against the stored value, so it read every sync as a
+            # new observation -- sighting_count +1 and last_seen moved to now on every
+            # re-read, and the insert recorded ingest time rather than the source's.
+            "last_seen": last_seen or first_seen or datetime.now(timezone.utc),
             # Did the SOURCE report a timestamp, or did we default to now()?
             #
             # This has to be recorded here because it is unrecoverable afterwards:
